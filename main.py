@@ -106,6 +106,7 @@ DEFAULT_SETTINGS = {
     "status_actions": True,
     "monitor_thread_id": None,
     "usage_prices": {
+        "gpt-6.3-astra": {"input": 8.0, "cached": 0.4, "write": 10.0, "output": 40.0, "as_of": "2026-12-11"},
         "gpt-6.2-astra": {"input": 8.0, "cached": 0.4, "write": 10.0, "output": 40.0, "as_of": "2026-11-17"},
         "gpt-6.2-sol": {"input": 2.0, "cached": 0.1, "write": 2.5, "output": 10.0, "as_of": "2026-11-17"},
         "gpt-6-astra": {"input": 10.0, "cached": 1.0, "write": 12.5, "output": 50.0, "as_of": "2026-10-30"},
@@ -114,6 +115,10 @@ DEFAULT_SETTINGS = {
         "gpt-6-luna": {"input": 0.1, "cached": 0.01, "write": 0.125, "output": 0.5, "as_of": "2026-10-30"},
     },
 }
+
+
+def ui_text(settings, zh, en):
+    return en if settings.get("subtitle_language") == "en" else zh
 
 
 def load_settings():
@@ -247,7 +252,8 @@ def remove_disabled_flag():
 class SettingsDialog(QDialog):
     def __init__(self, settings, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("Codex 桌宠设置")
+        self.language = settings.get("subtitle_language", "zh")
+        self.setWindowTitle(ui_text(settings, "Codex 桌宠设置", "Codex Pet Settings"))
         self.setModal(True)
         self.setMinimumWidth(380)
 
@@ -269,23 +275,33 @@ class SettingsDialog(QDialog):
         )
 
         self.autostart_check = QCheckBox(
-            "随 Codex 启动（登录后监听，检测到 Codex 再启动桌宠）"
+            ui_text(settings,
+                    "随 Codex 启动（登录后监听，检测到 Codex 再启动桌宠）",
+                    "Start with Codex (monitor after sign-in; show pet when Codex starts)")
         )
         self.language_combo = QComboBox()
         self.language_combo.addItem("中文", "zh")
         self.language_combo.addItem("English", "en")
         self.language_combo.setCurrentIndex(1 if settings.get("subtitle_language") == "en" else 0)
         self.thread_edit = QLineEdit(settings.get("monitor_thread_id") or "")
-        self.thread_edit.setPlaceholderText("留空：监听所有本地任务")
-        self.actions_check = QCheckBox("根据任务状态切换动作")
+        self.thread_edit.setPlaceholderText(
+            ui_text(settings, "留空：监听所有本地任务", "Leave blank to monitor all local tasks")
+        )
+        self.actions_check = QCheckBox(
+            ui_text(settings, "根据任务状态切换动作", "Change animation based on task status")
+        )
         self.actions_check.setChecked(settings.get("status_actions", True))
         self.autostart_check.setChecked(
             bool(settings.get("autostart_with_codex", False))
         )
 
-        self.mini_check = QCheckBox("迷你模式（隐藏字幕条）")
+        self.mini_check = QCheckBox(
+            ui_text(settings, "迷你模式（隐藏字幕条）", "Mini mode (hide status caption)")
+        )
         self.mini_check.setChecked(bool(settings.get("mini_mode", False)))
-        self.fullscreen_check = QCheckBox("全屏应用时自动隐藏")
+        self.fullscreen_check = QCheckBox(
+            ui_text(settings, "全屏应用时自动隐藏", "Hide automatically when an app is full screen")
+        )
         self.fullscreen_check.setChecked(
             bool(settings.get("auto_hide_fullscreen", False))
         )
@@ -316,18 +332,20 @@ class SettingsDialog(QDialog):
         bar_layout.addWidget(self.bar_slider, 1)
         bar_layout.addWidget(self.bar_value)
 
-        form.addRow("动作倍速", self.speed_combo)
-        form.addRow("字幕语言 / Language", self.language_combo)
-        form.addRow("跟踪任务 ID", self.thread_edit)
+        form.addRow(ui_text(settings, "动作倍速", "Animation speed"), self.speed_combo)
+        form.addRow(ui_text(settings, "界面与字幕语言", "UI and subtitle language"), self.language_combo)
+        form.addRow(ui_text(settings, "跟踪任务 ID", "Follow task ID"), self.thread_edit)
         form.addRow("", self.actions_check)
-        form.addRow("字幕大小", size_row)
-        form.addRow("字条长度", bar_row)
+        form.addRow(ui_text(settings, "字幕大小", "Caption size"), size_row)
+        form.addRow(ui_text(settings, "字条长度", "Caption bar width"), bar_row)
         form.addRow("", self.mini_check)
         form.addRow("", self.fullscreen_check)
         form.addRow("", self.autostart_check)
         layout.addLayout(form)
 
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Ok).setText(ui_text(settings, "确定", "OK"))
+        buttons.button(QDialogButtonBox.Cancel).setText(ui_text(settings, "取消", "Cancel"))
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
@@ -750,32 +768,33 @@ class PetWindow(QWidget):
 
     def contextMenuEvent(self, event):
         menu = QMenu(self)
-        menu.addAction(QAction('任务与用量 / Tasks & usage', self, triggered=self.open_usage_dashboard))
-        menu.addAction(QAction('找回桌宠 / Recover pet', self, triggered=self.recover_pet))
+        label = lambda zh, en: ui_text(self.settings, zh, en)
+        menu.addAction(QAction(label("任务与用量", "Tasks & usage"), self, triggered=self.open_usage_dashboard))
+        menu.addAction(QAction(label("找回桌宠", "Recover pet"), self, triggered=self.recover_pet))
         menu.addSeparator()
         menu.addAction(
             QAction(
-                "坐下",
+                label("坐下", "Sit"),
                 self,
                 triggered=lambda: self.manual_action("sit"),
             )
         )
         menu.addAction(
             QAction(
-                "放松",
+                label("放松", "Relax"),
                 self,
                 triggered=lambda: self.manual_action("idle"),
             )
         )
         menu.addAction(
             QAction(
-                "睡觉",
+                label("睡觉", "Sleep"),
                 self,
                 triggered=lambda: self.manual_action("sleep"),
             )
         )
         menu.addSeparator()
-        pet_menu = menu.addMenu("桌宠库")
+        pet_menu = menu.addMenu(label("桌宠库", "Pet library"))
         for name in list_pets():
             action = QAction(name, self, checkable=True)
             action.setChecked(name == self.pet_name)
@@ -784,33 +803,33 @@ class PetWindow(QWidget):
             )
             pet_menu.addAction(action)
         menu.addSeparator()
-        mini_action = QAction("迷你模式（隐藏字幕）", self, checkable=True)
+        mini_action = QAction(label("迷你模式（隐藏字幕）", "Mini mode (hide caption)"), self, checkable=True)
         mini_action.setChecked(not self.show_status)
         mini_action.triggered.connect(self.toggle_mini)
         menu.addAction(mini_action)
-        full_action = QAction("全屏应用时自动隐藏", self, checkable=True)
+        full_action = QAction(label("全屏应用时自动隐藏", "Auto-hide in full-screen apps"), self, checkable=True)
         full_action.setChecked(self.auto_hide_fullscreen)
         full_action.triggered.connect(self.toggle_fullscreen_auto_hide)
         menu.addAction(full_action)
         menu.addSeparator()
         menu.addAction(
             QAction(
-                "解锁拖动" if self.locked else "锁定拖动",
+                label("解锁拖动", "Unlock to move") if self.locked else label("锁定拖动", "Lock position"),
                 self,
                 triggered=self.toggle_lock,
             )
         )
         menu.addSeparator()
-        menu.addAction(QAction("设置...", self, triggered=self.open_settings))
+        menu.addAction(QAction(label("设置...", "Settings..."), self, triggered=self.open_settings))
         menu.addSeparator()
-        menu.addAction(QAction("放大", self, triggered=self.scale_up))
-        menu.addAction(QAction("缩小", self, triggered=self.scale_down))
+        menu.addAction(QAction(label("放大", "Increase size"), self, triggered=self.scale_up))
+        menu.addAction(QAction(label("缩小", "Decrease size"), self, triggered=self.scale_down))
         menu.addSeparator()
         menu.addAction(
-            QAction("隐藏到托盘", self, triggered=self.hide_to_tray)
+            QAction(label("隐藏到托盘", "Hide to tray"), self, triggered=self.hide_to_tray)
         )
         menu.addAction(
-            QAction("完全退出", self, triggered=self.quit_pet)
+            QAction(label("完全退出", "Quit pet"), self, triggered=self.quit_pet)
         )
         menu.exec(event.globalPos())
 
@@ -972,6 +991,7 @@ class PetWindow(QWidget):
 
     def open_settings(self):
         self.settings["speed"] = self.speed
+        previous_language = self.settings.get("subtitle_language", "zh")
         dialog = SettingsDialog(self.settings, self)
         if dialog.exec() != QDialog.Accepted:
             return
@@ -986,6 +1006,12 @@ class PetWindow(QWidget):
         merged.update(data)
         self.settings = merged
         save_settings(merged)
+        if data["subtitle_language"] != previous_language:
+            dashboard = self.usage_controller.dashboard
+            if dashboard is not None:
+                dashboard.close()
+                dashboard.deleteLater()
+                self.usage_controller.dashboard = None
         self.speed = float(data["speed"])
         self.subtitle_length = data["subtitle_length"]
         self.subtitle_size = int(data["subtitle_size"])
@@ -997,8 +1023,10 @@ class PetWindow(QWidget):
             if not set_autostart(bool(data["autostart_with_codex"])):
                 QMessageBox.warning(
                     self,
-                    "Codex 桌宠",
-                    "随 Codex 启动设置写入失败，请检查系统权限。",
+                    ui_text(self.settings, "Codex 桌宠", "Codex Pet"),
+                    ui_text(self.settings,
+                            "随 Codex 启动设置写入失败，请检查系统权限。",
+                            "Could not save the start-with-Codex setting. Check system permissions."),
                 )
         self.save_pet_state()
         self.refresh_status()

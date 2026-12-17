@@ -247,7 +247,7 @@ class GlobalMonitor:
     def load_cache(self):
         try:
             record = json.loads(self.cache_path.read_text(encoding='utf-8'))
-            if (isinstance(record, dict) and record.get('version') == 1
+            if (isinstance(record, dict) and record.get('version') == 2
                     and record.get('root') == str(self.root)
                     and isinstance(record.get('readers'), dict)):
                 return record.get('readers', {})
@@ -263,7 +263,7 @@ class GlobalMonitor:
             records = {str(path): reader.cache_record() for path, reader in self.readers.items()}
             self.cache_path.parent.mkdir(parents=True, exist_ok=True)
             temporary = self.cache_path.with_suffix('.tmp')
-            temporary.write_text(json.dumps(dict(version=1, root=str(self.root), readers=records),
+            temporary.write_text(json.dumps(dict(version=2, root=str(self.root), readers=records),
                                             ensure_ascii=False), encoding='utf-8')
             os.replace(temporary, self.cache_path)
             self.cache_dirty = False
@@ -301,25 +301,39 @@ class GlobalMonitor:
             paths = self.paths
             states = []
             loading = False
-            # Read only a couple of logs per timer tick so large historical
-            # directories cannot monopolize Python's GIL and freeze the UI.
+            # Keep the newest task and active tasks fresh, then drain the
+            # largest historical backlog. The old one-file-per-rotation policy
+            # gave each old file only 64 KiB every N polls, so a large log could
+            # keep the global loading flag set for hours.
             if paths:
                 batch = [paths[0]]
-                batch.extend(path for path in paths[1:]
-                             if self.reader_states[path].get('active'))
-                if len(paths) > 1:
-                    rotating_count = len(paths) - 1
-                    rotating = paths[1 + self.poll_cursor % rotating_count]
-                    if rotating not in batch:
-                        batch.append(rotating)
-                    self.poll_cursor = (self.poll_cursor + 1) % rotating_count
+                active_paths = [path for path in paths[1:]
+                                if self.reader_states[path].get('active')]
+                batch.extend(active_paths)
+                backlogs = []
+                for path in paths:
+                    if path in batch:
+                        continue
+                    try:
+                        lag = path.stat().st_size - self.readers[path].offset
+                    except OSError:
+                        continue
+                    if lag > 0:
+                        backlogs.append((lag, path))
+                if backlogs:
+                    batch.append(max(backlogs, key=lambda item: item[0])[1])
             else:
                 batch = []
             for path in batch:
                 reader = self.readers[path]
                 # Keep each reader attached to exactly one task file.
                 reader.path = path
-                read_limit = 1024*1024 if path == paths[0] else 64*1024
+                if path == paths[0]:
+                    read_limit = 4*1024*1024
+                elif path in active_paths:
+                    read_limit = 1024*1024
+                else:
+                    read_limit = 4*1024*1024
                 old_offset = reader.offset
                 state = reader.poll(max_read=read_limit)
                 if reader.offset != old_offset:
@@ -327,7 +341,15 @@ class GlobalMonitor:
                 self.reader_states[path] = state
             self.save_cache()
             for path in paths:
-                state = self.reader_states[path]
+                state = dict(self.reader_states[path])
+                # `reader_states` is also used for logs that were not polled in
+                # this tick. Rebuild their usage snapshot anyway so the Today
+                # bucket follows the local date across midnight while the pet
+                # stays open; otherwise their previous day's snapshot remains
+                # in the aggregate until that particular file is polled.
+                reader = self.readers[path]
+                state['usage'] = reader.usage.snapshot()
+                self.reader_states[path] = state
                 loading |= bool(state.get('loading') or state.get('error'))
                 states.append((str(path), state))
             active = [(path, s) for path, s in states if s.get('active')]

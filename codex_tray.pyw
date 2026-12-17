@@ -1,4 +1,5 @@
 import os
+import json
 import sys
 import winreg
 
@@ -7,6 +8,7 @@ from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+SETTINGS_PATH = os.path.join(BASE_DIR, "settings.json")
 TRAY_PID_FILE = os.path.join(BASE_DIR, "tray.pid")
 TRAY_STOP_FLAG = os.path.join(BASE_DIR, "tray_stop.flag")
 WATCHER_EXIT_FLAG = os.path.join(BASE_DIR, "watcher_exit.flag")
@@ -114,6 +116,14 @@ def quit_watcher():
     QApplication.instance().quit()
 
 
+def english_ui():
+    try:
+        with open(SETTINGS_PATH, encoding="utf-8") as f:
+            return json.load(f).get("subtitle_language") == "en"
+    except (OSError, ValueError, TypeError):
+        return False
+
+
 def main():
     with open(TRAY_PID_FILE, "w", encoding="utf-8") as f:
         f.write(str(os.getpid()))
@@ -121,20 +131,35 @@ def main():
         app = QApplication(sys.argv)
         app.setQuitOnLastWindowClosed(False)
         tray = QSystemTrayIcon(make_icon(), app)
-        tray.setToolTip("Ark Codex 桌宠")
+        tray.setToolTip("Ark Codex Deskpet")
         menu = QMenu()
-        show_action = QAction("显示桌宠", menu, triggered=show_pet)
-        close_action = QAction("隐藏桌宠", menu, triggered=close_pet)
-        autostart_action = QAction("开机自启动", menu, checkable=True)
+        show_action = QAction(menu)
+        show_action.triggered.connect(show_pet)
+        close_action = QAction(menu)
+        close_action.triggered.connect(close_pet)
+        autostart_action = QAction(menu)
+        autostart_action.setCheckable(True)
         autostart_action.setChecked(autostart_enabled())
         autostart_action.toggled.connect(set_autostart)
-        exit_action = QAction("退出", menu, triggered=quit_watcher)
+        exit_action = QAction(menu)
+        exit_action.triggered.connect(quit_watcher)
+
+        def refresh_menu_language():
+            english = english_ui()
+            show_action.setText("Show pet" if english else "显示桌宠")
+            close_action.setText("Hide pet" if english else "隐藏桌宠")
+            autostart_action.setText("Start with Windows" if english else "开机自启动")
+            exit_action.setText("Exit" if english else "退出")
+            tray.setToolTip("Ark Codex Deskpet" if english else "Ark Codex 桌宠")
+
         menu.addAction(show_action)
         menu.addAction(close_action)
         menu.addSeparator()
         menu.addAction(autostart_action)
         menu.addSeparator()
         menu.addAction(exit_action)
+        menu.aboutToShow.connect(refresh_menu_language)
+        refresh_menu_language()
         tray.setContextMenu(menu)
         tray.show()
 

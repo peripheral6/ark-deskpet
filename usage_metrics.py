@@ -1,9 +1,8 @@
 """Local usage accounting. No network calls, prompts, or response text."""
-from datetime import datetime
+from datetime import datetime, timedelta
 import math
 
 FIELDS = ('input_tokens', 'cached_input_tokens', 'cache_write_input_tokens', 'output_tokens')
-
 
 def counts(value):
     if not isinstance(value, dict):
@@ -63,6 +62,8 @@ class UsageLedger:
         self.turn = {}
         self.session = {}
         self.days = {}
+        self.hours = {}
+        self.hour_cutoff = (datetime.now() - timedelta(days=31)).date().isoformat()
         self.complete = True
         self.observed = False
 
@@ -104,8 +105,18 @@ class UsageLedger:
         add(self.session, model, delta)
         if stamp is not None:
             try:
-                day = datetime.fromtimestamp(stamp).date().isoformat()
-                add(self.days.setdefault(day, {}), model, delta)
+                local = datetime.fromtimestamp(stamp)
+                day = local.date().isoformat()
+                # Published snapshots can share buckets that are replaced on write.
+                daily = merge([self.days.get(day, {})])
+                add(daily, model, delta)
+                self.days[day] = daily
+                if day >= self.hour_cutoff:
+                    hour = local.strftime('%Y-%m-%dT%H')
+                    # Replace buckets so UI snapshots can safely share them.
+                    bucket = merge([self.hours.get(hour, {})])
+                    add(bucket, model, delta)
+                    self.hours[hour] = bucket
             except (ValueError, OverflowError, OSError):
                 self.complete = False
         else:
@@ -116,12 +127,14 @@ class UsageLedger:
         # Independent nested dicts prevent the background reader mutating UI data.
         return dict(turn=merge([self.turn]), session=merge([self.session]),
                     today=merge([self.days.get(day, {})]), day=day,
+                    days=dict(self.days), hours=dict(self.hours),
                     complete=self.complete, observed=self.observed)
 
     def cache_record(self):
         """Persist counters only; never cache message or response contents."""
         return dict(previous=self.previous, turn=self.turn, session=self.session,
-                    days=self.days, complete=self.complete, observed=self.observed)
+                    days=self.days, hours=self.hours,
+                    complete=self.complete, observed=self.observed)
 
     def restore_cache(self, record):
         def valid_bucket(bucket):
@@ -142,5 +155,9 @@ class UsageLedger:
             return False
         self.previous = previous
         self.turn, self.session, self.days = turn, session, days
+        hours = record.get('hours', {})
+        self.hours = {k: v for k, v in hours.items()
+                      if isinstance(k, str) and k[:10] >= self.hour_cutoff and valid_bucket(v)
+                      } if isinstance(hours, dict) else {}
         self.complete, self.observed = record['complete'], record['observed']
         return True

@@ -1,12 +1,14 @@
 """Hover card and local-only multi-task dashboard for the desktop pet."""
-from datetime import date
+from datetime import date, datetime
 from time import monotonic
 from PySide6.QtCore import Qt, QTimer, QObject
 from PySide6.QtGui import QGuiApplication, QFont, QCursor, QColor
 from PySide6.QtWidgets import (QFrame, QDialog, QLabel, QPushButton, QVBoxLayout,
     QHBoxLayout, QComboBox, QTableWidget, QTableWidgetItem, QHeaderView,
-    QFormLayout, QDoubleSpinBox, QLineEdit, QDialogButtonBox)
+    QFormLayout, QDoubleSpinBox, QLineEdit, QDialogButtonBox, QScrollArea, QSizeGrip)
 from usage_metrics import merge, summarize
+from usage_trends import UsageTrends
+from usage_skin import Skin, card, label
 
 
 def words(owner, zh, en):
@@ -123,7 +125,7 @@ class RatesDialog(QDialog):
         models = sorted({s.get('model') for s in tasks(owner) if s.get('model')}
                         | set(owner.settings.get('usage_prices', {})))
         self.model.addItems(models)
-        form.addRow('Model', self.model)
+        form.addRow(words(owner, '模型', 'Model'), self.model)
         self.rates = {}
         for key, zh, en in [('input', '未缓存输入', 'Uncached input'), ('cached', '缓存输入', 'Cached input'),
                             ('write', '缓存写入', 'Cache write'), ('output', '输出（含推理）', 'Output (incl. reasoning)')]:
@@ -141,6 +143,8 @@ class RatesDialog(QDialog):
         self.model.currentTextChanged.connect(self.load_rate)
         self.load_rate(self.model.currentText())
         buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Save).setText(words(owner, '保存', 'Save'))
+        buttons.button(QDialogButtonBox.Cancel).setText(words(owner, '取消', 'Cancel'))
         buttons.accepted.connect(self.save_rate)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
@@ -229,11 +233,21 @@ class HoverCard(QFrame):
         self.title.setText(words(owner, f'运行任务：{len(active)}', f'Running tasks: {len(active)}'))
         bucket = 'session' if scope == 'all' else scope
         value = summarize(merge([s.get('usage', {}).get(bucket, {}) for s in records]), owner.settings.get('usage_prices', {}))
+        # GlobalMonitor reads historical logs in batches. Its cached snapshots
+        # can temporarily be mixed with partially replayed files, so showing a
+        # dollar amount before the scan finishes is misleading (especially in
+        # the Today scope, which aggregates every local task).
+        loading = bool(owner.latest_status.get('loading')) and scope in ('today', 'all')
         partial = bool(value['unpriced'])
-        loading = scope == 'all' and owner.latest_status.get('loading')
-        cost_title = words(owner, '已定价部分估算' if partial else '已读取部分估价' if loading else '预计总花费',
-                           'Priced subtotal' if partial else 'Known estimate so far' if loading else 'Estimated total')
-        self.cost.setText(cost_title + '  ' + money(value['cost_usd']))
+        if loading:
+            cost_title = words(owner, '历史日志读取中，完成后显示估算',
+                               'Loading history; estimate appears when complete')
+            cost_text = '—'
+        else:
+            cost_title = words(owner, '已定价部分估算' if partial else '预计总花费',
+                               'Priced subtotal' if partial else 'Estimated total')
+            cost_text = money(value['cost_usd'])
+        self.cost.setText(cost_title + '  ' + cost_text)
         observed = any(s.get('usage', {}).get('observed') for s in records)
         text = words(owner,
             f'输入（含缓存）  {value["input_tokens"]:,}\n缓存输入  {value["cached_input_tokens"]:,}\n缓存写入  {value["cache_write_input_tokens"]:,}\n输出  {value["output_tokens"]:,}\n',
@@ -265,32 +279,140 @@ class HoverCard(QFrame):
         self.show()
 
 
+class DashboardHeader(QFrame):
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton and self.window().windowHandle().startSystemMove():
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+
 class TaskDashboard(QDialog):
+    TIME_COLUMN = 0
+    TASK_COLUMN = 6
+
     def __init__(self, owner):
-        super().__init__(owner, Qt.Tool | Qt.WindowStaysOnTopHint)
+        super().__init__(owner, Qt.Tool | Qt.WindowStaysOnTopHint | Qt.FramelessWindowHint)
+        self.setObjectName('dashboard')
+        self.setAttribute(Qt.WA_TranslucentBackground)
         self.setFont(QFont('Microsoft YaHei UI', 10))
         self.owner = owner
-        self.setWindowTitle(words(owner, '桌宠任务面板', 'Deskpet tasks'))
-        layout = QVBoxLayout(self)
-        self.notice = QLabel()
+        self.setWindowTitle(words(owner, 'Codex 用量与任务', 'Codex usage and tasks'))
+        window_layout = QVBoxLayout(self)
+        window_layout.setContentsMargins(0, 0, 0, 0)
+        shell = QFrame()
+        shell.setObjectName('dashboardShell')
+        window_layout.addWidget(shell)
+        outer = QVBoxLayout(shell)
+        outer.setContentsMargins(2, 2, 2, 1)
+        outer.setSpacing(0)
+        header = DashboardHeader()
+        header.setObjectName('dashboardHeader')
+        nav = QHBoxLayout(header)
+        nav.setContentsMargins(22, 12, 22, 12)
+        logo = label('>_', 'logo')
+        logo.setFixedSize(34, 34)
+        logo.setAlignment(Qt.AlignCenter)
+        nav.addWidget(logo)
+        nav.addWidget(label('Codex', 'brand'))
+        nav.addSpacing(20)
+        self.trends = UsageTrends(owner, words)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(self.trends)
+        task_card, layout = card(16)
+        for cn, en, callback in [
+            ('用量', 'Usage', lambda: scroll.verticalScrollBar().setValue(0)),
+            ('趋势', 'Trends', lambda: scroll.ensureWidgetVisible(self.trends.chart, 0, 12)),
+            ('任务', 'Tasks', lambda: scroll.ensureWidgetVisible(task_card, 0, 10)),
+        ]:
+            button = QPushButton(words(owner, cn, en))
+            button.setObjectName('nav')
+            button.clicked.connect(callback)
+            nav.addWidget(button)
+        nav.addStretch()
+        rates = QPushButton(words(owner, '参考价格', 'Pricing'))
+        rates.clicked.connect(self.prices)
+        nav.addWidget(rates)
+        self.skin_toggle = QPushButton()
+        self.skin_toggle.setCheckable(True)
+        self.skin_toggle.setToolTip(words(owner, '外观主题', 'Appearance'))
+        nav.addWidget(self.skin_toggle)
+        close_button = QPushButton('×')
+        close_button.setObjectName('windowClose')
+        close_button.setAccessibleName(words(owner, '关闭窗口', 'Close window'))
+        close_button.setToolTip(close_button.accessibleName())
+        close_button.clicked.connect(self.close)
+        nav.addWidget(close_button)
+        outer.addWidget(header)
+
+        # Keep the theme options in the same always-on-top window.
+        self.skin_options = QFrame()
+        self.skin_options.setObjectName('header')
+        options = QHBoxLayout(self.skin_options)
+        options.setContentsMargins(22, 6, 22, 6)
+        options.addStretch()
+        options.addWidget(label(words(owner, '外观主题', 'Appearance')))
+        self.skin_buttons = {}
+        for mode, cn, en in [('light', '云白', 'Cloud'), ('dark', '深夜', 'Midnight'),
+                             ('pet', '跟随桌宠', 'Pet colors')]:
+            button = QPushButton(words(owner, cn, en))
+            button.setObjectName('nav')
+            button.setCheckable(True)
+            button.setAutoExclusive(True)
+            button.clicked.connect(lambda _, key=mode: self.change_skin(key))
+            options.addWidget(button)
+            self.skin_buttons[mode] = button
+        self.skin_mode = owner.settings.get('usage_skin', 'light')
+        if self.skin_mode not in self.skin_buttons:
+            self.skin_mode = 'light'
+        self.skin_buttons[self.skin_mode].setChecked(True)
+        self.skin_toggle.toggled.connect(self.skin_options.setVisible)
+        self.skin_toggle.toggled.connect(self.update_skin_label)
+        self.skin_options.hide()
+        self.update_skin_label()
+        outer.addWidget(self.skin_options)
+        outer.addWidget(scroll, 1)
+        grip = QSizeGrip(self)
+        grip.setFixedSize(16, 13)
+        resize_row = QHBoxLayout()
+        resize_row.setContentsMargins(0, 0, 7, 2)
+        resize_row.addStretch()
+        resize_row.addWidget(grip)
+        outer.addLayout(resize_row)
+        content = self.trends.layout()
+        content.addWidget(task_card)
+        self.trends.day_selected.connect(
+            lambda: QTimer.singleShot(0, scroll, lambda: scroll.ensureWidgetVisible(self.trends.chart, 0, 12)))
+        self.apply_skin()
+        layout.addWidget(label(words(owner, '本地任务', 'Local tasks'), 'section'))
+        self.notice = label('')
         self.notice.setWordWrap(True)
         layout.addWidget(self.notice)
-        self.table = QTableWidget(0, 6)
-        self.table.setHorizontalHeaderLabels([words(owner, '匿名任务', 'Task'), words(owner, '状态', 'Status'),
-            'Model', words(owner, '本次Tokens', 'Run tokens'), words(owner, '估算USD', 'Est. USD'), words(owner, '耗时', 'Duration')])
+        self.table = QTableWidget(0, self.TASK_COLUMN + 1)
+        self.table.setHorizontalHeaderLabels([words(owner, '时间', 'Time'), words(owner, '状态', 'Status'),
+            words(owner, '模型', 'Model'), words(owner, '本次 Tokens', 'Run tokens'),
+            words(owner, '估算 USD', 'Est. USD'), words(owner, '耗时', 'Duration'),
+            words(owner, '任务', 'Task')])
+        self.table.horizontalHeaderItem(self.TIME_COLUMN).setToolTip(words(
+            owner, '本地时间，优先显示开始时间', 'Local time, using start time when available'))
+        self.table.verticalHeader().hide()
+        self.table.setAlternatingRowColors(True)
+        self.table.setShowGrid(False)
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
         self.table.setSelectionMode(QTableWidget.SingleSelection)
         self.table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.table.verticalHeader().setDefaultSectionSize(34)
+        self.table.setMinimumHeight(220)
         header = self.table.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.Interactive)
         header.setStretchLastSection(True)
-        for column, width in enumerate((120, 90, 150, 110, 105)):
+        for column, width in enumerate((130, 90, 155, 119, 110, 80, 110)):
             self.table.setColumnWidth(column, width)
         layout.addWidget(self.table)
         row = QHBoxLayout()
         for zh, en, callback in [('跟踪选中任务', 'Follow selected', self.follow),
                                  ('跟踪全部', 'Follow all', lambda: owner.follow_task(None)),
-                                 ('参考价格', 'Reference prices', self.prices),
                                  ('找回桌宠', 'Recover pet', owner.recover_pet)]:
             button = QPushButton(words(owner, zh, en))
             button.clicked.connect(callback)
@@ -300,64 +422,114 @@ class TaskDashboard(QDialog):
         self.timer.setInterval(3000)
         self.timer.timeout.connect(self.refresh)
         self.timer.start()
-        self.resize(780, 460)
+        screen = owner.screen().availableGeometry()
+        self.resize(min(1060, screen.width()-32), min(810, screen.height()-60))
         self.refresh()
 
-    def refresh(self):
-        if not self.isVisible() and self.table.rowCount():
+    def refresh(self, *_):
+        if not self.isVisible():
             return
-        selected = self.table.item(self.table.currentRow(), 0)
+        if self.skin_mode == 'pet' and self.skin_pet != getattr(self.owner, 'pet_name', None):
+            self.apply_skin()
+        self.trends.refresh()
+        selected = self.table.item(self.table.currentRow(), self.TASK_COLUMN)
         selected_id = selected.data(Qt.UserRole) if selected else None
-        records = sorted(tasks(self.owner), key=lambda s: (bool(s.get('active')), s.get('started_at') or 0), reverse=True)
+        records = sorted(tasks(self.owner), key=lambda task: (
+            task.get('started_at') or task.get('finished_at') or 0), reverse=True)
         total_records = len(records)
         records = records[:100]
         prices = self.owner.settings.get('usage_prices', {})
         rows = []
-        for i, task in enumerate(records):
+        for task in records:
             identity = task.get('task_id', '')
+            stamp = task.get('started_at') or task.get('finished_at')
+            try:
+                local_time = datetime.fromtimestamp(stamp) if stamp else None
+            except (OverflowError, OSError, TypeError, ValueError):
+                local_time = None
+            time_note = words(self.owner, '开始时间', 'Started') if task.get('started_at') else words(
+                self.owner, '结束时间', 'Ended')
             value = summarize(task.get('usage', {}).get('turn', {}), prices)
-            columns = ['Task ' + identity[-8:], phase_label(self.owner, task.get('phase')), task.get('model') or '—',
+            columns = [local_time.strftime('%m-%d %H:%M:%S') if local_time else '—',
+                       phase_label(self.owner, task.get('phase')), task.get('model') or '—',
                        f'{value["total_tokens"]:,}' if task.get('usage', {}).get('observed') else '—',
-                       money(value['cost_usd']), duration(task)]
+                       money(value['cost_usd']), duration(task), identity[-8:] or '—']
             if not task.get('usage', {}).get('complete', True):
                 columns[3] += ' *'
                 columns[4] += ' *'
             elif value['unpriced']:
                 columns[4] += ' *'
-            rows.append((identity, columns))
+            tooltip = f'{time_note} · {local_time:%Y-%m-%d %H:%M:%S}' if local_time else ''
+            rows.append((identity, tuple(columns), tooltip))
         signature = (self.owner.settings.get('monitor_thread_id'),
                      bool(self.owner.latest_status.get('loading')),
-                     tuple((identity, tuple(columns)) for identity, columns in rows))
+                     tuple(rows))
         if signature == getattr(self, '_last_signature', None):
             return
         self._last_signature = signature
         self.table.setUpdatesEnabled(False)
         self.table.setRowCount(len(rows))
-        for i, (identity, columns) in enumerate(rows):
+        for i, (identity, columns, tooltip) in enumerate(rows):
             for j, content in enumerate(columns):
                 item = QTableWidgetItem(content)
-                if j == 0:
+                if j == self.TIME_COLUMN:
+                    item.setToolTip(tooltip)
+                if j == self.TASK_COLUMN:
                     item.setData(Qt.UserRole, identity)
                 self.table.setItem(i, j, item)
             if identity == selected_id:
                 self.table.selectRow(i)
         self.table.setUpdatesEnabled(True)
         target = self.owner.settings.get('monitor_thread_id')
-        scope = 'Task ' + target[-8:] if target else words(self.owner, '全部本地任务', 'All local tasks')
+        scope = words(self.owner, '任务 ', 'Task ') + target[-8:] if target else words(self.owner, '全部本地任务', 'All local tasks')
         clipped = words(self.owner, f'（显示最近 {len(records)} / {total_records} 项）',
                         f' (showing latest {len(records)} of {total_records})') if total_records > len(records) else ''
-        self.notice.setText(words(self.owner, '跟踪：', 'Following: ') + scope + clipped + '\n' + words(self.owner,
+        behavior = words(self.owner, 'ArkMates 的动作和状态字幕会随所跟踪任务的状态变化。',
+                         'ArkMates’ animations and status captions follow the tracked tasks.')
+        self.notice.setText(words(self.owner, '跟踪：', 'Following: ') + scope + clipped + '  ·  ' + behavior + '\n' + words(self.owner,
             '仅本机日志，不展示正文。* 表示统计不完整或有模型缺价；无结束事件不能判定完成。价格是固定参考价估算，非账单。',
             'Local logs only; no text. * = partial accounting or missing model rates. Missing end events remain unresolved. Flat-rate estimates, NOT a bill.'))
 
     def follow(self):
-        item = self.table.item(self.table.currentRow(), 0)
+        item = self.table.item(self.table.currentRow(), self.TASK_COLUMN)
         if item:
             self.owner.follow_task(item.data(Qt.UserRole))
             self.refresh()
 
+    def hideEvent(self, event):
+        self.skin_toggle.setChecked(False)
+        self.trends.date_button.setChecked(False)
+        super().hideEvent(event)
+
+    def update_skin_label(self, *_):
+        marker = '−' if self.skin_toggle.isChecked() else '+'
+        self.skin_toggle.setText(f'{self.skin_buttons[self.skin_mode].text()}  {marker}')
+
+    def change_skin(self, mode):
+        self.skin_mode = mode
+        self.update_skin_label()
+        self.skin_toggle.setChecked(False)
+        self.skin_toggle.setFocus()
+        self.apply_skin()
+        self.owner.settings['usage_skin'] = mode
+        self.owner.save_position()
+        self.refresh()
+
+    def apply_skin(self):
+        self.skin_pet = getattr(self.owner, 'pet_name', None)
+        image = self.owner.current_image() if self.skin_mode == 'pet' and hasattr(self.owner, 'current_image') else None
+        skin = Skin(self.skin_mode, theme_from_image(image))
+        self.setStyleSheet(skin.css())
+        self.trends.skin = skin
+        self.trends.style_calendar(skin)
+        for chart in (self.trends.chart, self.trends.ring, self.trends.heatmap):
+            chart.skin = skin
+            chart.update()
+
     def prices(self):
-        RatesDialog(self.owner).exec()
+        dialog = RatesDialog(self.owner)
+        dialog.setStyleSheet(self.styleSheet())
+        dialog.exec()
         self.refresh()
 
 
